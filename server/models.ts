@@ -84,6 +84,7 @@ AtsResultSchema.index({ userId: 1, resumeId: 1, createdAt: -1 });
 const RoadmapSchema = new mongoose.Schema({
   userId: { type: String, required: true, index: true },
   resumeId: { type: String, required: true, index: true },
+  targetRole: { type: String, default: '' },
   title: { type: String },
   sprints: { type: [mongoose.Schema.Types.Mixed], default: [] },
   salary_projection: { type: mongoose.Schema.Types.Mixed, default: {} },
