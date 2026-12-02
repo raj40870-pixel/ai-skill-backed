@@ -597,17 +597,20 @@ async function generateContentReliably(options: {
     console.log(`[server] [Circuit Breaker Active] Attempting quick recovery (${remainingSec}s remaining)...`);
   }
 
-  // Verified active production Gemini model order (gemini-3.1-flash-lite is fastest & healthy across pool)
+  // Verified active production Gemini model order (gemini-3.5-flash-lite is primary healthy fast model across pool)
   const availableFallbacks = [
-    "gemini-3.1-flash-lite"
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-latest"
   ];
 
   const modelsToTry: string[] = [];
   if (options.model) {
-    // Prefer gemini-3.1-flash-lite ahead of overloaded models
-    if (options.model === "gemini-3.8-flash" || options.model === "gemini-flash-latest") {
-      modelsToTry.push("gemini-3.1-flash-lite");
-    } else {
+    if (options.model === "gemini-3.8-flash" || options.model === "gemini-flash-latest" || options.model === "gemini-3.1-flash-lite" || options.model === "gemini-2.0-flash" || options.model === "gemini-2.5-flash") {
+      modelsToTry.push("gemini-3.5-flash-lite");
+    }
+    if (!modelsToTry.includes(options.model) && !options.model.startsWith("gemini-2.")) {
       modelsToTry.push(options.model);
     }
   }
@@ -674,11 +677,22 @@ async function generateContentReliably(options: {
                                   errorDetails.includes("API_KEY_INVALID") ||
                                   errorDetails.includes("API key not valid");
 
+        const isModelUnavailable = errorDetails.includes("503") ||
+                                   errorDetails.includes("UNAVAILABLE") ||
+                                   errorDetails.includes("high demand") ||
+                                   errorDetails.includes("404") ||
+                                   errorDetails.includes("NOT_FOUND");
+
         const isTimeoutOrNetwork = errorDetails.includes("Timeout") ||
                                    errorDetails.includes("ECONNRESET") ||
                                    errorDetails.includes("fetch failed");
 
         console.warn(`[server] [AI Attempt Note] Model ${currentModel} (key: ${keyPreview}): ${rawMessage || errorDetails.substring(0, 150)}`);
+
+        // If a single model is overloaded (503) or unavailable (404), try the next model in modelsToTry on the same healthy key
+        if (isModelUnavailable && !isQuotaError && !isPermissionError) {
+          continue;
+        }
 
         // Rotate immediately on quota, permission, or slow/timeout errors so we never stall on one bad key
         if (isQuotaError || isPermissionError || isTimeoutOrNetwork) {
@@ -839,13 +853,13 @@ function mapSelectedModelToGemini(modelName?: string): string {
   // Map models to active, verified Google production models
   const model = modelName?.toLowerCase() || "";
   
+  if (model.includes("3.5") || model.includes("3.1") || model.includes("lite")) return "gemini-3.5-flash-lite";
   if (model.includes("3.8")) return "gemini-3.8-flash";
-  if (model.includes("3.1") || model.includes("lite")) return "gemini-3.1-flash-lite";
   if (model.includes("latest")) return "gemini-flash-latest";
   if (model.includes("pro")) return "gemini-3.8-flash";
   
   // Return the fastest verified active model:
-  return "gemini-3.1-flash-lite";
+  return "gemini-3.5-flash-lite";
 }
 
 
@@ -3808,8 +3822,8 @@ async function startServer() {
             try {
               console.log("[guest-scan] Digital parse yielded low text, attempting fast Vision OCR for PDF...");
               const ocrRes = await generateContentReliably({
-                model: "gemini-3.1-flash-lite",
-                timeoutMs: 15000,
+                model: "gemini-3.5-flash-lite",
+                timeoutMs: 20000,
                 contents: [
                   { inlineData: { data: base64, mimeType: 'application/pdf' } },
                   { text: "Extract all text, sections, skills, work experience, and profile details from this resume PDF. Return clean readable text." }
@@ -3857,8 +3871,8 @@ async function startServer() {
       // Run fast AI scan to detect 4 Target Roles + Top 3 Issues + 1 Sample XYZ Rewrite
       try {
         const aiResponse = await generateContentReliably({
-          model: "gemini-3.1-flash-lite",
-          timeoutMs: 14000,
+          model: "gemini-3.5-flash-lite",
+          timeoutMs: 18000,
           contents: `You are an elite talent profiler and ATS auditor.
 Analyze this resume text and return a high-impact guest preview summary:
 1. "candidateName": candidate's name or "Job Seeker".
@@ -4959,7 +4973,7 @@ Return valid JSON with format:
           console.log(`[server] [AI Vision] Triggering Gemini Multimodal Vision OCR for PDF (streamChars=${cleanStream.length}, words=${multiCharWords.length}, markers=${matchedKeywordsCount}, corrupted=${spacedTextCorruption})...`);
           try {
             const ocrResponse = await generateContentReliably({
-              model: "gemini-3.1-flash-lite",
+              model: "gemini-3.5-flash-lite",
               timeoutMs: 25000,
               contents: [
                 {
@@ -5008,7 +5022,7 @@ Transcribe all readable information into clean, complete, unshortened text organ
         console.log(`[server] [AI Vision] Analyzing photo/image scan: ${filename} (${mimeType})`);
         try {
           const ocrResponse = await generateContentReliably({
-            model: "gemini-3.1-flash-lite",
+            model: "gemini-3.5-flash-lite",
             contents: [
               {
                 inlineData: {
@@ -5068,8 +5082,8 @@ Transcribe all readable information into clean, complete text formatted by secti
       try {
         console.log(`[server] [AI Document Analysis] Running deep evidence-based role & profile indexing (${text.length} chars)...`);
         const aiAnalysis = await generateContentReliably({
-          model: "gemini-3.1-flash-lite",
-          timeoutMs: 16000,
+          model: "gemini-3.5-flash-lite",
+          timeoutMs: 22000,
           contents: `You are an elite executive technical & non-technical career strategist and ATS profiler.
 Carefully read EVERY section of the candidate's resume below before making any decision.
 
@@ -5416,7 +5430,7 @@ Return ONLY a valid JSON object matching this exact schema:
       const keysStatus = getGeminiKeysStatus();
       res.json({
         ...keysStatus,
-        supportedProductionModels: ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-pro"],
+        supportedProductionModels: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"],
         timestamp: new Date().toISOString()
       });
     } catch (err: any) {
@@ -5427,7 +5441,7 @@ Return ONLY a valid JSON object matching this exact schema:
   // Test live AI generation with current keys and models
   app.get("/api/system/test-ai", async (req, res) => {
     try {
-      const modelToTest = (req.query.model as string) || "gemini-2.0-flash";
+      const modelToTest = (req.query.model as string) || "gemini-3.5-flash-lite";
       const pool = getGeminiApiKeyPool();
       const results: any[] = [];
       
