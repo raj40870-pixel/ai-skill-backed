@@ -2787,7 +2787,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/users/:uid/profile/preferences", async (req, res) => {
+  app.post("/api/users/:uid/profile/preferences", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -2796,6 +2796,9 @@ async function startServer() {
           requiresAuth: true,
           isGuest: true
         });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Unauthorized profile update." });
       }
       if (isMongoConnected()) {
         const userDoc = await User.findOne({ uid });
@@ -2835,7 +2838,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/users/:uid/profile/xp", async (req, res) => {
+  app.post("/api/users/:uid/profile/xp", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -2844,6 +2847,9 @@ async function startServer() {
           requiresAuth: true,
           isGuest: true
         });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Unauthorized XP update." });
       }
       const { xpPoints, streak } = req.body;
       if (isMongoConnected()) {
@@ -2877,7 +2883,7 @@ async function startServer() {
   });
 
   // Avatar Update Endpoint
-  app.post("/api/users/:uid/avatar", async (req, res) => {
+  app.post("/api/users/:uid/avatar", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -2886,6 +2892,9 @@ async function startServer() {
           requiresAuth: true,
           isGuest: true
         });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Unauthorized avatar update." });
       }
       const { photoURL } = req.body;
       if (isMongoConnected()) {
