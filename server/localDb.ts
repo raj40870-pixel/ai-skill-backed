@@ -457,6 +457,20 @@ export const localDb = {
     return null;
   },
 
+  resolveAllSystemErrorLogs() {
+    const db = readDb();
+    if (!db.systemErrorLogs) return 0;
+    let updatedCount = 0;
+    db.systemErrorLogs.forEach(item => {
+      if (!item.resolved) {
+        item.resolved = true;
+        updatedCount++;
+      }
+    });
+    if (updatedCount > 0) writeDb(db);
+    return updatedCount;
+  },
+
   clearSystemErrorLogs(onlyResolved = true) {
     const db = readDb();
     if (!db.systemErrorLogs) return 0;

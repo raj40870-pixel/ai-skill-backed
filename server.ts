@@ -2585,6 +2585,32 @@ async function startServer() {
   });
 
   // 3. Admin: Toggle Error Resolution status
+  app.post("/api/admin/errors/resolve-all", authenticateToken, async (req: any, res: any) => {
+    try {
+      const userEmail = (req.user?.email || '').toLowerCase().trim();
+      const isAdmin = isFounderEmail(userEmail);
+      if (!isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admin only." });
+      }
+
+      let resolvedCount = 0;
+      if (isMongoConnected()) {
+        const result = await SystemErrorLog.updateMany(
+          { resolved: { $ne: true } },
+          { $set: { resolved: true } }
+        );
+        resolvedCount = result.modifiedCount || 0;
+      } else {
+        resolvedCount = localDb.resolveAllSystemErrorLogs();
+      }
+
+      res.json({ success: true, resolvedCount });
+    } catch (err: any) {
+      console.error("[Admin Radar] Resolve all errors failed:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post("/api/admin/errors/:errorId/resolve", authenticateToken, async (req: any, res: any) => {
     try {
       const userEmail = (req.user?.email || '').toLowerCase().trim();
