@@ -11,6 +11,7 @@ interface LocalDbData {
   chatSessions?: any[];
   supportTickets?: any[];
   systemErrorLogs?: any[];
+  guestTrackers?: any[];
 }
 
 let cachedDb: LocalDbData | null = null;
@@ -19,16 +20,17 @@ function readDb(): LocalDbData {
   if (cachedDb) return cachedDb;
   try {
     if (!fs.existsSync(DB_FILE)) {
-      const defaultData: LocalDbData = { users: [], resumes: [], atsResults: [], roadmaps: [], chatSessions: [], supportTickets: [], systemErrorLogs: [] };
+      const defaultData: LocalDbData = { users: [], resumes: [], atsResults: [], roadmaps: [], chatSessions: [], supportTickets: [], systemErrorLogs: [], guestTrackers: [] };
       fs.writeFileSync(DB_FILE, JSON.stringify(defaultData), 'utf8');
       cachedDb = defaultData;
       return cachedDb;
     }
     const content = fs.readFileSync(DB_FILE, 'utf8');
-    const parsed = JSON.parse(content || '{"users":[],"resumes":[],"atsResults":[],"roadmaps":[],"chatSessions":[],"supportTickets":[],"systemErrorLogs":[]}');
+    const parsed = JSON.parse(content || '{"users":[],"resumes":[],"atsResults":[],"roadmaps":[],"chatSessions":[],"supportTickets":[],"systemErrorLogs":[],"guestTrackers":[]}');
     if (!parsed.chatSessions) parsed.chatSessions = [];
     if (!parsed.supportTickets) parsed.supportTickets = [];
     if (!parsed.systemErrorLogs) parsed.systemErrorLogs = [];
+    if (!parsed.guestTrackers) parsed.guestTrackers = [];
     cachedDb = parsed;
     return cachedDb!;
   } catch (err) {
@@ -466,5 +468,44 @@ export const localDb = {
     }
     writeDb(db);
     return initialCount - db.systemErrorLogs.length;
+  },
+
+  // Guest 1-Time Scan Tracking
+  hasUsedGuestScan(ipHash: string, fingerprintHash?: string): boolean {
+    const db = readDb();
+    const list = db.guestTrackers || [];
+    return list.some(
+      (g: any) =>
+        g.guest_free_scan_used === true &&
+        ((ipHash && g.ipHash === ipHash) ||
+          (fingerprintHash && g.fingerprintHash === fingerprintHash))
+    );
+  },
+
+  markGuestScanUsed(entry: { ipHash: string; fingerprintHash?: string; guestUid?: string; userAgent?: string }) {
+    const db = readDb();
+    if (!db.guestTrackers) db.guestTrackers = [];
+    const existing = db.guestTrackers.find(
+      (g: any) =>
+        (entry.ipHash && g.ipHash === entry.ipHash) ||
+        (entry.fingerprintHash && g.fingerprintHash === entry.fingerprintHash)
+    );
+    if (existing) {
+      existing.guest_free_scan_used = true;
+      existing.usedAt = new Date().toISOString();
+      if (entry.guestUid) existing.guestUid = entry.guestUid;
+      if (entry.fingerprintHash) existing.fingerprintHash = entry.fingerprintHash;
+    } else {
+      db.guestTrackers.push({
+        ipHash: entry.ipHash,
+        fingerprintHash: entry.fingerprintHash || '',
+        guestUid: entry.guestUid || '',
+        userAgent: entry.userAgent || '',
+        guest_free_scan_used: true,
+        createdAt: new Date().toISOString(),
+        usedAt: new Date().toISOString()
+      });
+    }
+    writeDb(db);
   }
 };

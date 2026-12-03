@@ -37,7 +37,7 @@ function setCachedAiResponse(cacheKey: string, data: any) {
   }
   aiResponseCache.set(cacheKey, { data, expiresAt: Date.now() + AI_CACHE_TTL_MS });
 }
-import { User, Resume, AtsResult, Roadmap, ChatSession, SupportTicket, SystemErrorLog } from "./server/models";
+import { User, Resume, AtsResult, Roadmap, ChatSession, SupportTicket, SystemErrorLog, GuestTracker } from "./server/models";
 import { localDb } from "./server/localDb";
 
 // --- EMAIL CONFIGURATION & OTP DISPATCH ---
@@ -1417,6 +1417,102 @@ async function startServer() {
     // Verification disabled as per user request
     next();
   };
+
+  // --- GUEST 1-TIME ACCOUNT TRACKING HELPERS (IP + DEVICE FINGERPRINT + COOKIE + DB) ---
+  const getClientIp = (req: any): string => {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return forwarded.split(',')[0].trim();
+    }
+    return String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  };
+
+  const hashTrackerValue = (val: string): string => {
+    if (!val) return '';
+    return crypto.createHash('sha256').update(val).digest('hex');
+  };
+
+  const hasGuestUsedCookie = (req: any): boolean => {
+    const cookieHeader = String(req.headers['cookie'] || '');
+    return /(?:^|;\s*)careernav_guest_used=1(?:;|$)/.test(cookieHeader);
+  };
+
+  const checkGuestScanEligibility = async (req: any, deviceFingerprint?: string): Promise<{ allowed: boolean; guest_free_scan_used: boolean }> => {
+    if (hasGuestUsedCookie(req)) {
+      return { allowed: false, guest_free_scan_used: true };
+    }
+    const clientIp = getClientIp(req);
+    const ipHash = hashTrackerValue(clientIp);
+    const fpRaw = String(deviceFingerprint || req.headers['x-device-fingerprint'] || '').trim();
+    const fingerprintHash = fpRaw ? hashTrackerValue(fpRaw) : '';
+
+    try {
+      if (isMongoConnected()) {
+        const orConditions: any[] = [{ ipHash }];
+        if (fingerprintHash) orConditions.push({ fingerprintHash });
+        const existing = await GuestTracker.findOne({
+          guest_free_scan_used: true,
+          $or: orConditions
+        }).lean();
+        if (existing) {
+          return { allowed: false, guest_free_scan_used: true };
+        }
+      } else {
+        if (localDb.hasUsedGuestScan(ipHash, fingerprintHash)) {
+          return { allowed: false, guest_free_scan_used: true };
+        }
+      }
+    } catch (e: any) {
+      console.warn("[server] [GuestTracker] Check warning:", e?.message);
+    }
+    return { allowed: true, guest_free_scan_used: false };
+  };
+
+  const markGuestScanUsed = async (req: any, res: any, guestUid: string, deviceFingerprint?: string) => {
+    const clientIp = getClientIp(req);
+    const ipHash = hashTrackerValue(clientIp);
+    const fpRaw = String(deviceFingerprint || req.headers['x-device-fingerprint'] || '').trim();
+    const fingerprintHash = fpRaw ? hashTrackerValue(fpRaw) : '';
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 250);
+
+    try {
+      if (isMongoConnected()) {
+        await GuestTracker.findOneAndUpdate(
+          fingerprintHash ? { $or: [{ ipHash }, { fingerprintHash }] } : { ipHash },
+          {
+            $set: {
+              ipHash,
+              fingerprintHash,
+              guestUid,
+              guest_free_scan_used: true,
+              userAgent,
+              usedAt: new Date()
+            }
+          },
+          { upsert: true, new: true }
+        );
+      } else {
+        localDb.markGuestScanUsed({ ipHash, fingerprintHash, guestUid, userAgent });
+      }
+    } catch (e: any) {
+      console.warn("[server] [GuestTracker] Mark warning:", e?.message);
+    }
+
+    // Set persistent cookie for 30 days
+    res.setHeader('Set-Cookie', `careernav_guest_used=1; Path=/; Max-Age=${30 * 24 * 60 * 60}; SameSite=Lax`);
+  };
+
+  app.get("/api/guest/status", async (req: any, res) => {
+    const fp = String(req.query?.fp || req.headers['x-device-fingerprint'] || '');
+    const status = await checkGuestScanEligibility(req, fp);
+    res.json(status);
+  });
+
+  app.post("/api/guest/status", async (req: any, res) => {
+    const fp = String(req.body?.deviceFingerprint || req.headers['x-device-fingerprint'] || '');
+    const status = await checkGuestScanEligibility(req, fp);
+    res.json(status);
+  });
 
   app.get("/api/users/:uid/usage", async (req, res) => {
     try {
@@ -3964,7 +4060,7 @@ Return ONLY valid JSON matching this schema:
   }
 
   // 3. Generate Roadmap & Skill Gap Report Endpoint
-  app.post("/api/resume/roadmap", authenticateToken, requireVerification, async (req, res) => {
+  app.post("/api/resume/roadmap", optionalAuth, async (req: any, res) => {
     try {
       const { parsedResume, currentRole, targetRole, yoe, model, uid } = req.body;
       if (!parsedResume) return res.status(400).json({ error: "Missing parsed resume context" });
@@ -4157,7 +4253,7 @@ Return ONLY valid JSON matching this schema:
   });
 
   // 4. Real-Time Verified Salary Insights Endpoint
-  app.post("/api/salary/insights", authenticateToken, requireVerification, async (req, res) => {
+  app.post("/api/salary/insights", optionalAuth, async (req: any, res) => {
     try {
       const { city, track, targetRole, skills, yoe, model } = req.body;
       if (!city || !track) {
@@ -4433,10 +4529,11 @@ Return valid JSON with format:
   // --- COMPREHENSIVE CAREER ANALYSIS PIPELINE (STAGES 1-5) ---
   app.post("/api/career/analyze", async (req: any, res) => {
     try {
-      const { filename = "resume.pdf", targetRole, region, model } = req.body;
+      const { filename = "resume.pdf", targetRole, region, model, deviceFingerprint } = req.body;
       let text = (req.body.text || req.body.resumeText || req.body.rawText || req.body.content || "").trim();
       
       let uid = req.body.uid;
+      let isAuthenticatedUser = false;
       const authHeader = req.headers['authorization'];
       const token = authHeader && authHeader.split(' ')[1];
       if (token) {
@@ -4444,6 +4541,7 @@ Return valid JSON with format:
           const decoded = jwt.verify(token, JWT_SECRET) as any;
           if (decoded && decoded.uid) {
             uid = decoded.uid;
+            isAuthenticatedUser = true;
           }
         } catch (e: any) {
           console.warn("[server] [Analysis] Optional JWT verification failed:", e.message);
@@ -4451,6 +4549,20 @@ Return valid JSON with format:
       }
       if (!uid) {
         uid = `guest_${Date.now()}`;
+      }
+      const isGuestAnalysis = !isAuthenticatedUser || uid.startsWith('guest_');
+
+      // Enforce 1-Time Guest Limit via IP + Device Fingerprint + Cookie + DB Flag
+      if (isGuestAnalysis) {
+        const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
+        if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
+          return res.status(403).json({
+            error: "Free guest analysis already used",
+            guest_free_scan_used: true,
+            requiresAuth: true,
+            message: "You have already used your 1-time free Guest Resume Analysis on this device or network. Please Sign In or Create a Free Account to continue!"
+          });
+        }
       }
 
       // Check scan usage quota for authenticated users
@@ -4860,8 +4972,11 @@ Return valid JSON with format:
         savedRoadmapObj = { id: savedRoadmap._id, ...savedRoadmap };
       }
 
-      // Deduct 1 analysis credit upon successful completion
-      if (uid && !uid.startsWith('guest_')) {
+      // Deduct 1 analysis credit upon successful completion (or mark 1-time guest scan used)
+      if (isGuestAnalysis) {
+        await markGuestScanUsed(req, res, uid, deviceFingerprint);
+        console.log(`[server] [Analysis] Marked 1-time free guest scan as used for ${uid}`);
+      } else if (uid && !uid.startsWith('guest_')) {
         await checkAndIncrementUsage(uid, true);
         console.log(`[server] [Analysis] Deducted 1 scan credit for user ${uid}`);
       }
@@ -4873,7 +4988,9 @@ Return valid JSON with format:
         resume: savedResumeObj,
         ats: savedAtsObj,
         roadmap: savedRoadmapObj,
-        market: stage34Data.marketAnalysis
+        market: stage34Data.marketAnalysis,
+        isGuest: isGuestAnalysis,
+        guest_free_scan_used: isGuestAnalysis
       });
 
     } catch (error: any) {
@@ -5227,7 +5344,7 @@ Return ONLY a valid JSON object matching this exact schema:
   });
 
   // 7. Market Compare Global Analyzer Endpoint
-  app.post("/api/market/compare", authenticateToken, requireVerification, async (req, res) => {
+  app.post("/api/market/compare", optionalAuth, async (req: any, res) => {
     try {
       const { resumeText, targetRole, region, model } = req.body;
       const roleStr = targetRole || "Frontend Developer";

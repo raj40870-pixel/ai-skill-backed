@@ -157,6 +157,18 @@ const SystemErrorLogSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now, index: true }
 });
 
+// Guest 1-Time Scan Tracker Schema (IP Hash + Device Fingerprint Hash)
+const GuestTrackerSchema = new mongoose.Schema({
+  ipHash: { type: String, required: true, index: true },
+  fingerprintHash: { type: String, default: '', index: true },
+  guestUid: { type: String, default: '', index: true },
+  guest_free_scan_used: { type: Boolean, default: true, index: true },
+  userAgent: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now },
+  usedAt: { type: Date, default: Date.now }
+});
+GuestTrackerSchema.index({ ipHash: 1, fingerprintHash: 1 });
+
 export const User = mongoose.model('User', UserSchema);
 export const Resume = mongoose.model('Resume', ResumeSchema);
 export const AtsResult = mongoose.model('AtsResult', AtsResultSchema);
@@ -164,3 +176,4 @@ export const Roadmap = mongoose.model('Roadmap', RoadmapSchema);
 export const ChatSession = mongoose.model('ChatSession', ChatSessionSchema);
 export const SupportTicket = mongoose.model('SupportTicket', SupportTicketSchema);
 export const SystemErrorLog = mongoose.model('SystemErrorLog', SystemErrorLogSchema);
+export const GuestTracker = mongoose.model('GuestTracker', GuestTrackerSchema);
