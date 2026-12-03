@@ -4526,9 +4526,12 @@ Return ONLY valid JSON matching this schema:
     }
   });
 
-  // AI Interview Questions Generation Endpoint
-  app.post("/api/interview/questions", async (req, res) => {
+  // AI Interview Questions Generation Endpoint (Locked for non-logged-in users)
+  app.post("/api/interview/questions", authenticateToken, async (req: any, res: any) => {
     try {
+      if (isGuestUid(req.user?.uid)) {
+        return res.status(403).json({ error: "Login required for AI Interview Practice.", requiresAuth: true });
+      }
       const { skills = [], targetRole = "Software Engineer", parsedResume, model } = req.body;
       const skillsString = (skills || []).join(", ");
       const interviewCacheKey = `interview:${targetRole.toLowerCase()}:${skillsString.slice(0, 120).toLowerCase()}`;
@@ -4616,9 +4619,12 @@ Return ONLY valid JSON matching this schema:
     }
   });
 
-  // AI Interview Answer Evaluation Endpoint
-  app.post("/api/interview/evaluate", async (req, res) => {
+  // AI Interview Answer Evaluation Endpoint (Locked for non-logged-in users)
+  app.post("/api/interview/evaluate", authenticateToken, async (req: any, res: any) => {
     try {
+      if (isGuestUid(req.user?.uid)) {
+        return res.status(403).json({ error: "Login required for AI Interview Practice.", requiresAuth: true });
+      }
       const { question, answerText, model } = req.body;
       if (!question || !answerText) {
         return res.status(400).json({ error: "Missing question or answer" });
@@ -4666,9 +4672,12 @@ Return ONLY valid JSON matching this schema:
     }
   });
 
-  // AI Interview Answer Hindi-to-Professional-English Translation Endpoint
-  app.post("/api/interview/translate-answer", async (req, res) => {
+  // AI Interview Answer Hindi-to-Professional-English Translation Endpoint (Locked for non-logged-in users)
+  app.post("/api/interview/translate-answer", authenticateToken, async (req: any, res: any) => {
     try {
+      if (isGuestUid(req.user?.uid)) {
+        return res.status(403).json({ error: "Login required for AI Interview Practice.", requiresAuth: true });
+      }
       const { hindiText, question, model } = req.body;
       if (!hindiText || !hindiText.trim()) {
         return res.status(400).json({ error: "Missing text to translate" });
