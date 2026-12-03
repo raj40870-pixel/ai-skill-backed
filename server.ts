@@ -65,10 +65,14 @@ async function sendEmail(to: string, subject: string, text: string, html?: strin
   try {
     const mailOptions = {
       from: `"Career Navigation AI" <${SMTP_USER}>`,
+      replyTo: SMTP_USER,
       to,
       subject,
       text,
-      html
+      html,
+      headers: {
+        'X-Entity-Ref-ID': crypto.randomUUID()
+      }
     };
     const info = await mailTransporter.sendMail(mailOptions);
     console.log(`[server] [Email] Sent successfully to ${to}, messageId: ${info.messageId}`);
@@ -81,68 +85,30 @@ async function sendEmail(to: string, subject: string, text: string, html?: strin
 
 async function sendOtpEmail(to: string, otp: string, type: 'register' | 'reset') {
   const isRegister = type === 'register';
-  const title = isRegister ? "Verify Your Email Address" : "Reset Your Password";
-  const actionText = isRegister ? "Account Verification Code" : "Password Reset Code";
-  const subtitle = isRegister 
-    ? "Welcome to Career Navigation AI. Please enter your 6-digit verification code below to verify your email and activate your account."
-    : "We received a request to reset your Career Navigation AI password. Use the 6-digit verification code below to set a new secure password.";
+  const title = isRegister ? "Verify Your Email Address" : "Password Reset Request";
+  const subtitle = isRegister
+    ? "Use this 6-digit verification code to complete your Career Navigation AI registration."
+    : "Use this 6-digit verification code to reset your Career Navigation AI account password.";
 
   const html = `
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>${title}</title>
-      <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f1f5f9; margin: 0; padding: 24px; color: #1e293b; }
-        .card { max-width: 520px; margin: 0 auto; background: #ffffff; border-radius: 16px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.06); }
-        .header { background: linear-gradient(135deg, #1e3a8a, #2563eb); padding: 32px 24px; text-align: center; color: #ffffff; }
-        .header h1 { margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.5px; }
-        .header p { margin: 8px 0 0; font-size: 13px; opacity: 0.9; }
-        .content { padding: 32px 24px; }
-        .badge { display: inline-block; padding: 5px 14px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #2563eb; background: #eff6ff; border-radius: 9999px; margin-bottom: 14px; }
-        .greeting { font-size: 16px; font-weight: 700; margin-bottom: 8px; color: #0f172a; }
-        .desc { font-size: 14px; line-height: 1.6; color: #475569; margin-bottom: 24px; }
-        .otp-box { background: #f8fafc; border: 2px dashed #93c5fd; border-radius: 12px; padding: 20px; text-align: center; margin: 24px 0; }
-        .otp-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.5px; color: #64748b; margin-bottom: 6px; }
-        .otp-code { font-family: 'Courier New', Courier, monospace; font-size: 38px; font-weight: 900; letter-spacing: 10px; color: #1e293b; margin: 0; }
-        .notice { font-size: 13px; color: #475569; line-height: 1.5; margin-top: 24px; padding: 14px 16px; background: #fffbeb; border-radius: 10px; border-left: 4px solid #f59e0b; }
-        .footer { padding: 20px 24px; background: #f8fafc; border-top: 1px solid #e2e8f0; text-align: center; font-size: 12px; color: #94a3b8; }
-      </style>
-    </head>
-    <body>
-      <div class="card">
-        <div class="header">
-          <h1>🎯 Career Navigation AI</h1>
-          <p>Autonomous Career Architecture & ATS Intelligence</p>
-        </div>
-        <div class="content">
-          <div class="badge">${actionText}</div>
-          <div class="greeting">Welcome to Career Navigation AI,</div>
-          <div class="desc">${subtitle}</div>
-          <div class="otp-box">
-            <div class="otp-label">One-Time Verification Code</div>
-            <div class="otp-code">${otp}</div>
-          </div>
-          <div class="notice">
-            ⏰ <strong>Valid for 10 minutes.</strong><br/>
-            🔒 <em>Security Warning:</em> Never share this verification code with anyone.
-          </div>
-        </div>
-        <div class="footer">
-          Sent by Career Navigation AI &bull; ${new Date().getFullYear()}<br/>
-          If you did not request this email, please ignore it.
-        </div>
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; color: #1e293b; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px;">
+      <h2 style="margin: 0 0 12px; font-size: 20px; color: #0f172a;">${title}</h2>
+      <p style="margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #475569;">${subtitle}</p>
+      <div style="background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+        <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #64748b; margin-bottom: 6px;">Verification Code</div>
+        <div style="font-family: 'Courier New', Courier, monospace; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #1e293b;">${otp}</div>
       </div>
-    </body>
-    </html>
+      <p style="margin: 0 0 8px; font-size: 13px; color: #475569;">This code is valid for <strong>10 minutes</strong>. Never share it with anyone.</p>
+      <p style="margin: 16px 0 0; font-size: 12px; color: #94a3b8; border-top: 1px solid #e2e8f0; padding-top: 12px;">
+        Career Navigation AI &bull; If you did not request this email, you can safely ignore it.
+      </p>
+    </div>
   `;
 
-  const subject = isRegister 
-    ? `Your Verification Code: ${otp} - Career Navigation AI`
-    : `Password Reset Code: ${otp} - Career Navigation AI`;
-  const text = `Welcome to Career Navigation AI. Your ${actionText} is: ${otp}. It will expire in 10 minutes. Never share this code.`;
+  const subject = isRegister
+    ? "Career Navigation AI - Email Verification Code"
+    : "Career Navigation AI - Password Reset Code";
+  const text = `${title}\n\n${subtitle}\n\nYour 6-digit code is: ${otp}\n\nThis code is valid for 10 minutes. Never share it with anyone.\nIf you did not request this, please ignore this email.`;
 
   return await sendEmail(to, subject, text, html);
 }
