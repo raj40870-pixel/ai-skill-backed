@@ -1419,6 +1419,12 @@ async function startServer() {
   };
 
   // --- GUEST 1-TIME ACCOUNT TRACKING HELPERS (IP + DEVICE FINGERPRINT + COOKIE + DB) ---
+  const isGuestUid = (uid?: any): boolean => {
+    if (!uid || typeof uid !== 'string') return true;
+    const clean = uid.trim();
+    return !clean || clean.startsWith('guest_') || clean.startsWith('temp_') || clean === 'undefined' || clean === 'null';
+  };
+
   const getClientIp = (req: any): string => {
     const forwarded = req.headers['x-forwarded-for'];
     if (typeof forwarded === 'string' && forwarded.trim()) {
@@ -1517,6 +1523,20 @@ async function startServer() {
   app.get("/api/users/:uid/usage", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        const guestStatus = await checkGuestScanEligibility(req, String(req.headers['x-device-fingerprint'] || ''));
+        return res.json({
+          plan: 'GUEST_TRIAL',
+          analysisCount: guestStatus.guest_free_scan_used ? 1 : 0,
+          availableCredits: guestStatus.allowed ? 1 : 0,
+          resetDate: new Date().toISOString(),
+          limit: 1,
+          tokensUsed: 0,
+          tokenLimit: 50000,
+          isGuest: true,
+          isAdmin: false
+        });
+      }
       const user = await getUserUsage(uid);
       if (!user) return res.status(404).json({ error: "User not found" });
 
@@ -2159,16 +2179,21 @@ async function startServer() {
 
       let allUsers: any[] = [];
       if (isMongoConnected()) {
-        allUsers = await User.find({}, 'uid email displayName xpPoints streak plan createdAt').lean();
+        allUsers = await User.find(
+          { email: { $not: /^temp_.*@careernav\.ai$/i } },
+          'uid email displayName xpPoints streak plan createdAt'
+        ).lean();
       } else {
-        allUsers = localDb.getAllUsers().map(u => ({
-          uid: u.uid,
-          email: u.email,
-          displayName: u.displayName,
-          xpPoints: u.xpPoints,
-          streak: u.streak,
-          plan: u.plan
-        }));
+        allUsers = localDb.getAllUsers()
+          .filter(u => !/^temp_.*@careernav\.ai$/i.test(String(u.email || '')))
+          .map(u => ({
+            uid: u.uid,
+            email: u.email,
+            displayName: u.displayName,
+            xpPoints: u.xpPoints,
+            streak: u.streak,
+            plan: u.plan
+          }));
       }
       allUsers = allUsers.map((u: any) => ({
         ...u,
@@ -2747,6 +2772,7 @@ async function startServer() {
   app.get("/api/users/:uid/profile/preferences", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) return res.status(200).json({});
       let userDoc: any = null;
       if (isMongoConnected()) {
         userDoc = await User.findOne({ uid });
@@ -2764,38 +2790,40 @@ async function startServer() {
   app.post("/api/users/:uid/profile/preferences", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest account is temporary and cannot be saved to MongoDB. Please Sign In or Create an Account to save your profile.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       if (isMongoConnected()) {
-        let userDoc = await User.findOne({ uid });
-        
+        const userDoc = await User.findOne({ uid });
         if (!userDoc) {
-          // Create skeleton if missing (guest fallback)
-          userDoc = new User({
-            uid,
-            email: `temp_${uid}@careernav.ai`,
-            displayName: req.body.fullname || 'Temporary Guest',
-            preferences: req.body
-          });
-        } else {
-          userDoc.preferences = {
-            ...userDoc.preferences,
-            ...req.body
-          };
-          
-          if (req.body.fullname) {
-            userDoc.displayName = req.body.fullname;
-          }
+          return res.status(404).json({ error: "Account not found. Please sign in again." });
+        }
+        userDoc.preferences = {
+          ...userDoc.preferences,
+          ...req.body
+        };
+
+        if (req.body.fullname) {
+          userDoc.displayName = req.body.fullname;
         }
 
         await userDoc.save();
         res.json(userDoc.preferences);
       } else {
         const userDoc = localDb.getUserByUid(uid);
+        if (!userDoc) {
+          return res.status(404).json({ error: "Account not found. Please sign in again." });
+        }
         const updatedUser = {
+          ...userDoc,
           uid,
-          email: userDoc?.email || `temp_${uid}@careernav.ai`,
-          displayName: req.body.fullname || userDoc?.displayName || 'Temporary Guest',
+          displayName: req.body.fullname || userDoc.displayName,
           preferences: {
-            ...(userDoc?.preferences || {}),
+            ...(userDoc.preferences || {}),
             ...req.body
           }
         };
@@ -2810,20 +2838,18 @@ async function startServer() {
   app.post("/api/users/:uid/profile/xp", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest XP is session-only and not saved to MongoDB.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       const { xpPoints, streak } = req.body;
       if (isMongoConnected()) {
         const userDoc = await User.findOne({ uid });
         if (!userDoc) {
-          // Create user object if they are dynamic / guest login first storage
-          const newUser = new User({
-            uid,
-            email: `temp_${uid}@careernav.ai`,
-            displayName: 'Temporary Guest',
-            xpPoints: xpPoints || 1250,
-            streak: streak || 7
-          });
-          await newUser.save();
-          return res.json({ xpPoints: newUser.xpPoints, streak: newUser.streak });
+          return res.status(404).json({ error: "Account not found." });
         }
 
         if (typeof xpPoints === 'number') userDoc.xpPoints = xpPoints;
@@ -2833,12 +2859,14 @@ async function startServer() {
         res.json({ xpPoints: userDoc.xpPoints, streak: userDoc.streak });
       } else {
         const userDoc = localDb.getUserByUid(uid);
+        if (!userDoc) {
+          return res.status(404).json({ error: "Account not found." });
+        }
         const updatedUser = {
+          ...userDoc,
           uid,
-          xpPoints: typeof xpPoints === 'number' ? xpPoints : (userDoc?.xpPoints || 1250),
-          streak: typeof streak === 'number' ? streak : (userDoc?.streak || 7),
-          displayName: userDoc?.displayName || 'Temporary Guest',
-          email: userDoc?.email || `temp_${uid}@careernav.ai`
+          xpPoints: typeof xpPoints === 'number' ? xpPoints : (userDoc.xpPoints || 1250),
+          streak: typeof streak === 'number' ? streak : (userDoc.streak || 7)
         };
         const saved = localDb.saveUser(updatedUser);
         res.json({ xpPoints: saved.xpPoints, streak: saved.streak });
@@ -2852,30 +2880,31 @@ async function startServer() {
   app.post("/api/users/:uid/avatar", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest avatars cannot be persisted. Please Sign In or Create an Account.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       const { photoURL } = req.body;
       if (isMongoConnected()) {
-        let userDoc = await User.findOne({ uid });
-        
+        const userDoc = await User.findOne({ uid });
         if (!userDoc) {
-          userDoc = new User({
-            uid,
-            email: `temp_${uid}@careernav.ai`,
-            displayName: 'Temporary Guest',
-            photoURL
-          });
-        } else {
-          userDoc.photoURL = photoURL;
+          return res.status(404).json({ error: "Account not found." });
         }
-        
+        userDoc.photoURL = photoURL;
         await userDoc.save();
         res.json({ success: true, photoURL: userDoc.photoURL });
       } else {
         const userDoc = localDb.getUserByUid(uid);
+        if (!userDoc) {
+          return res.status(404).json({ error: "Account not found." });
+        }
         const updatedUser = {
+          ...userDoc,
           uid,
-          photoURL,
-          displayName: userDoc?.displayName || 'Temporary Guest',
-          email: userDoc?.email || `temp_${uid}@careernav.ai`
+          photoURL
         };
         const saved = localDb.saveUser(updatedUser);
         res.json({ success: true, photoURL: saved.photoURL });
@@ -2890,6 +2919,13 @@ async function startServer() {
   app.post("/api/users/:uid/resumes", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest resumes are temporary in your browser session. Please Sign In or Create an Account to save to MongoDB.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       const { text, filename, parsedData, targetRole } = req.body;
 
       const canSave = await checkHistoryLimit(uid);
@@ -2899,16 +2935,9 @@ async function startServer() {
 
       if (isMongoConnected()) {
         console.log(`[server] [History] Attempting to save resume for user: ${uid}`);
-        // Ensure user document exists or make one
-        let userDoc = await User.findOne({ uid });
+        const userDoc = await User.findOne({ uid });
         if (!userDoc) {
-          console.log(`[server] [History] User ${uid} not found in DB, creating placeholder document.`);
-          userDoc = new User({
-            uid,
-            email: `temp_${uid}@careernav.ai`,
-            displayName: 'Temporary Guest'
-          });
-          await userDoc.save();
+          return res.status(404).json({ error: "User account not found. Please sign in again." });
         }
 
         const newResume = new Resume({
@@ -2934,19 +2963,16 @@ async function startServer() {
           _id: rid
         });
       } else {
-        let userDoc = localDb.getUserByUid(uid);
+        const userDoc = localDb.getUserByUid(uid);
         if (!userDoc) {
-          localDb.saveUser({
-            uid,
-            email: `temp_${uid}@careernav.ai`,
-            displayName: 'Temporary Guest'
-          });
+          return res.status(404).json({ error: "User account not found. Please sign in again." });
         }
 
         const savedResume = localDb.saveResume({
           userId: uid,
           text,
           filename,
+          targetRole: targetRole || 'Full Stack Developer',
           parsedData
         });
         res.json({ id: savedResume._id, ...savedResume });
@@ -2956,9 +2982,142 @@ async function startServer() {
     }
   });
 
+  // --- SAVE ACCOUNT: ATOMIC GUEST SESSION MIGRATION TO PERMANENT ACCOUNT ---
+  app.post("/api/users/:uid/import-guest-analysis", authenticateToken, async (req: any, res: any) => {
+    try {
+      const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(400).json({ error: "Cannot import into a temporary guest ID." });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Unauthorized account migration request." });
+      }
+
+      const { resumeData, atsData, roadmap, marketAnalysis, targetRole } = req.body || {};
+      const resumeText = String(resumeData?.text || "").trim();
+      if (!resumeText || resumeText.length < 10) {
+        return res.status(400).json({ error: "No analyzed guest resume found to import." });
+      }
+
+      const finalRole = String(targetRole || resumeData?.targetRole || roadmap?.targetRole || "Software Engineer").trim();
+      const filename = String(resumeData?.filename || "Guest_Resume.pdf").trim();
+      const parsedData = resumeData?.parsedData || {};
+      const contentHash = resumeData?.contentHash || calculateHash(resumeText);
+
+      if (isMongoConnected()) {
+        const ownerUser = await User.findOne({ uid });
+        if (!ownerUser) {
+          return res.status(404).json({ error: "Target user account not found in MongoDB." });
+        }
+
+        const existing = await Resume.findOne({ userId: uid, contentHash, targetRole: finalRole });
+        if (existing) {
+          const rid = existing._id.toString();
+          const [existingAts, existingRoadmap] = await Promise.all([
+            AtsResult.findOne({ userId: uid, resumeId: rid }).lean(),
+            Roadmap.findOne({ userId: uid, resumeId: rid }).lean()
+          ]);
+          return res.json({
+            success: true,
+            alreadySaved: true,
+            resume: { ...existing.toObject(), id: rid, _id: rid },
+            ats: existingAts,
+            roadmap: existingRoadmap
+          });
+        }
+
+        const canSave = await checkHistoryLimit(uid);
+        if (!canSave) {
+          return res.status(403).json({ error: "History slots full (3/3). Delete an older resume to save this guest scan." });
+        }
+
+        const newResume = new Resume({
+          userId: uid,
+          text: resumeText,
+          filename,
+          contentHash,
+          targetRole: finalRole,
+          parsedData,
+          createdAt: new Date()
+        });
+        await newResume.save();
+        const resumeId = newResume._id.toString();
+
+        let savedAtsObj: any = null;
+        if (atsData && typeof atsData === 'object') {
+          const newAts = new AtsResult({
+            ...atsData,
+            _id: undefined,
+            userId: uid,
+            resumeId,
+            evaluatedRole: atsData.evaluatedRole || finalRole,
+            createdAt: new Date()
+          });
+          await newAts.save();
+          savedAtsObj = { ...newAts.toObject(), id: newAts._id.toString(), _id: newAts._id.toString() };
+        }
+
+        let savedRoadmapObj: any = null;
+        if (roadmap && typeof roadmap === 'object') {
+          const newRoadmap = new Roadmap({
+            ...roadmap,
+            _id: undefined,
+            userId: uid,
+            resumeId,
+            targetRole: finalRole,
+            marketAnalysis: marketAnalysis || roadmap.marketAnalysis,
+            createdAt: new Date()
+          });
+          await newRoadmap.save();
+          savedRoadmapObj = { ...newRoadmap.toObject(), id: newRoadmap._id.toString(), _id: newRoadmap._id.toString() };
+        }
+
+        await checkAndIncrementUsage(uid, true);
+        await User.updateOne({ uid }, { $inc: { xpPoints: 250 } });
+
+        console.log(`[server] [SaveAccount] Migrated ephemeral guest resume -> MongoDB ${resumeId} for ${ownerUser.email} (${uid})`);
+        return res.json({
+          success: true,
+          resume: { ...newResume.toObject(), id: resumeId, _id: resumeId },
+          ats: savedAtsObj,
+          roadmap: savedRoadmapObj
+        });
+      } else {
+        const savedResume = localDb.saveResume({
+          userId: uid,
+          text: resumeText,
+          filename,
+          contentHash,
+          targetRole: finalRole,
+          parsedData
+        });
+        let savedAtsObj: any = null;
+        if (atsData) {
+          const savedAts = localDb.saveAtsResult({ ...atsData, _id: undefined, userId: uid, resumeId: savedResume._id });
+          savedAtsObj = { id: savedAts._id, ...savedAts };
+        }
+        let savedRoadmapObj: any = null;
+        if (roadmap) {
+          const savedRoadmap = localDb.saveRoadmap({ ...roadmap, _id: undefined, userId: uid, resumeId: savedResume._id, targetRole: finalRole, marketAnalysis: marketAnalysis || roadmap.marketAnalysis });
+          savedRoadmapObj = { id: savedRoadmap._id, ...savedRoadmap };
+        }
+        return res.json({
+          success: true,
+          resume: { id: savedResume._id, ...savedResume },
+          ats: savedAtsObj,
+          roadmap: savedRoadmapObj
+        });
+      }
+    } catch (err: any) {
+      console.error("[server] [SaveAccount] Guest import error:", err);
+      return res.status(500).json({ error: err.message || "Failed to save guest analysis to account" });
+    }
+  });
+
   app.get("/api/users/:uid/resumes", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) return res.json([]);
       const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
       // 1. Auto-cleanup: Prune resumes older than 30 days (Data Retention Policy)
@@ -3198,6 +3357,13 @@ async function startServer() {
       const {
         uid,
       } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest ATS results are temporary in your browser session. Please Sign In or Create an Account to save to MongoDB.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       const {
         score,
         market_match,
@@ -3266,6 +3432,7 @@ async function startServer() {
   app.get("/api/users/:uid/atsResults", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) return res.json(null);
       const { resumeId } = req.query;
       
       if (isMongoConnected()) {
@@ -3288,6 +3455,13 @@ async function startServer() {
   app.post("/api/users/:uid/roadmaps", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) {
+        return res.status(403).json({
+          error: "Guest roadmaps are temporary in your browser session. Please Sign In or Create an Account to save to MongoDB.",
+          requiresAuth: true,
+          isGuest: true
+        });
+      }
       const { title, targetRole, sprints, salary_projection, skill_gap_report, marketAnalysis, resumeId } = req.body;
       if (isMongoConnected()) {
         console.log(`[server] [History] Saving Roadmap for user ${uid}, Resume: ${resumeId}`);
@@ -3334,6 +3508,7 @@ async function startServer() {
   app.get("/api/users/:uid/roadmaps", async (req, res) => {
     try {
       const { uid } = req.params;
+      if (isGuestUid(uid)) return res.json(null);
       const { resumeId } = req.query;
 
       if (isMongoConnected()) {
@@ -3741,10 +3916,22 @@ async function startServer() {
   // 2. Dual-Engine ATS Score Endpoint - Universal Document Quality + Target-Role Fit (Optional Auth for Guests)
   app.post("/api/resume/ats", optionalAuth, async (req: any, res: any) => {
     try {
-      const { text, jobTitle = "General", jobDescription = "", model, uid: bodyUid, resumeId } = req.body;
+      const { text, jobTitle = "General", jobDescription = "", model, uid: bodyUid, resumeId, deviceFingerprint } = req.body;
       const uid = req.user?.uid || bodyUid;
       const isGuest = !req.user;
       if (!text) return res.status(400).json({ error: "Missing text for ATS score" });
+
+      if (isGuest) {
+        const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
+        if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
+          return res.status(403).json({
+            error: "Free guest analysis already used",
+            guest_free_scan_used: true,
+            requiresAuth: true,
+            message: "Your 1-time free Guest Analysis has been used. Please Sign In or Save Account to run unlimited live ATS re-audits!"
+          });
+        }
+      }
 
       if (uid && req.user) {
         const usageCheck = await checkAndIncrementUsage(uid, false); // Check only
@@ -3885,7 +4072,16 @@ async function startServer() {
   // 2b. Guest Scan Endpoint - 1-Click Free Instant Scan Without Sign-Up (High-Conversion Frictionless Entry)
   app.post("/api/resume/guest-scan", async (req, res) => {
     try {
-      const { text: rawText, base64, mimeType: rawMime = "application/pdf", filename = "resume.pdf" } = req.body;
+      const { text: rawText, base64, mimeType: rawMime = "application/pdf", filename = "resume.pdf", deviceFingerprint } = req.body;
+      const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
+      if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
+        return res.status(403).json({
+          error: "Free guest analysis already used",
+          guest_free_scan_used: true,
+          requiresAuth: true,
+          message: "You have already used your 1-time free Guest Analysis on this device or network. Please Sign In or Create a Free Account!"
+        });
+      }
       let text = rawText || "";
       let mimeType = rawMime || "application/pdf";
       const ext = (filename.split('.').pop() || '').toLowerCase();
@@ -4062,10 +4258,24 @@ Return ONLY valid JSON matching this schema:
   // 3. Generate Roadmap & Skill Gap Report Endpoint
   app.post("/api/resume/roadmap", optionalAuth, async (req: any, res) => {
     try {
-      const { parsedResume, currentRole, targetRole, yoe, model, uid } = req.body;
+      const { parsedResume, currentRole, targetRole, yoe, model, uid: bodyUid, deviceFingerprint } = req.body;
+      const uid = req.user?.uid || bodyUid;
+      const isGuest = !req.user;
       if (!parsedResume) return res.status(400).json({ error: "Missing parsed resume context" });
 
-      if (uid) {
+      if (isGuest) {
+        const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
+        if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
+          return res.status(403).json({
+            error: "Free guest analysis already used",
+            guest_free_scan_used: true,
+            requiresAuth: true,
+            message: "Your 1-time free Guest Analysis has been used. Please Sign In or Save Account to generate additional role roadmaps!"
+          });
+        }
+      }
+
+      if (uid && req.user) {
         const usageCheck = await checkAndIncrementUsage(uid, false); // Check only
         if (!usageCheck.allowed) {
           return res.status(403).json({ error: "Weekly limit reached" });
@@ -4560,7 +4770,7 @@ Return valid JSON with format:
             error: "Free guest analysis already used",
             guest_free_scan_used: true,
             requiresAuth: true,
-            message: "You have already used your 1-time free Guest Resume Analysis on this device or network. Please Sign In or Create a Free Account to continue!"
+            message: "You have already used your 1-time free Guest Resume Analysis on this device or network. Please Sign In or Create a Free Account to analyze more resumes!"
           });
         }
       }
@@ -4903,14 +5113,86 @@ Return valid JSON with format:
       if (!stage5Data.title) stage5Data.title = `30-60-90 Day Career Roadmap for ${role}`;
       console.log(`[server] [Analysis] Parallel Stages 1-5 finished in ${Date.now() - pipelineStartMs}ms | Role: "${role}" | ATS: ${stage12Data.atsResult.score} | Sprints: ${stage5Data.sprints.length}`);
 
-      // 4. Save to Database (MongoDB or local JSON database)
+      // 4. Save to Database (ONLY for real authenticated users — Guest accounts stay ephemeral!)
       let savedResumeObj: any;
       let savedAtsObj: any;
       let savedRoadmapObj: any;
 
-      if (isMongoConnected()) {
-        try {
-          const newResume = new Resume({
+      if (isGuestAnalysis) {
+        const ts = Date.now();
+        const guestResumeId = `guest_resume_${ts}`;
+        savedResumeObj = {
+          _id: guestResumeId,
+          id: guestResumeId,
+          userId: uid,
+          text,
+          filename,
+          contentHash,
+          targetRole: role,
+          parsedData: stage12Data.parsedData,
+          isGuest: true,
+          createdAt: new Date().toISOString()
+        };
+        savedAtsObj = {
+          _id: `guest_ats_${ts}`,
+          id: `guest_ats_${ts}`,
+          userId: uid,
+          resumeId: guestResumeId,
+          ...stage12Data.atsResult,
+          isGuest: true,
+          createdAt: new Date().toISOString()
+        };
+        savedRoadmapObj = {
+          _id: `guest_roadmap_${ts}`,
+          id: `guest_roadmap_${ts}`,
+          userId: uid,
+          resumeId: guestResumeId,
+          targetRole: role,
+          ...stage5Data,
+          marketAnalysis: stage34Data.marketAnalysis,
+          skill_gap_report: stage34Data.gapAnalysis,
+          isGuest: true,
+          createdAt: new Date().toISOString()
+        };
+        console.log(`[server] [Analysis] Ephemeral guest analysis returned (0 user/resume rows saved to MongoDB) for ${uid}`);
+      } else {
+        if (isMongoConnected()) {
+          try {
+            const newResume = new Resume({
+              userId: uid,
+              text,
+              filename,
+              contentHash,
+              targetRole: role,
+              parsedData: stage12Data.parsedData
+            });
+            await newResume.save();
+            savedResumeObj = newResume.toObject();
+            const resumeId = newResume._id.toString();
+
+            const newAts = new AtsResult({
+              userId: uid,
+              resumeId: resumeId,
+              ...stage12Data.atsResult
+            });
+            const newRoadmap = new Roadmap({
+              userId: uid,
+              resumeId: resumeId,
+              targetRole: role,
+              ...stage5Data,
+              marketAnalysis: stage34Data.marketAnalysis,
+              skill_gap_report: stage34Data.gapAnalysis
+            });
+            await Promise.all([newAts.save(), newRoadmap.save()]);
+            savedAtsObj = newAts.toObject();
+            savedRoadmapObj = newRoadmap.toObject();
+          } catch (dbErr: any) {
+            console.warn("[server] [Analysis] Mongo save notice, storing in local db:", dbErr?.message);
+          }
+        }
+
+        if (!savedResumeObj) {
+          const savedResume = localDb.saveResume({
             userId: uid,
             text,
             filename,
@@ -4918,58 +5200,25 @@ Return valid JSON with format:
             targetRole: role,
             parsedData: stage12Data.parsedData
           });
-          await newResume.save();
-          savedResumeObj = newResume.toObject();
-          const resumeId = newResume._id.toString();
+          savedResumeObj = { id: savedResume._id, ...savedResume };
 
-          const newAts = new AtsResult({
+          const savedAts = localDb.saveAtsResult({
             userId: uid,
-            resumeId: resumeId,
+            resumeId: savedResume._id,
             ...stage12Data.atsResult
           });
-          const newRoadmap = new Roadmap({
+          savedAtsObj = { id: savedAts._id, ...savedAts };
+
+          const savedRoadmap = localDb.saveRoadmap({
             userId: uid,
-            resumeId: resumeId,
+            resumeId: savedResume._id,
             targetRole: role,
             ...stage5Data,
             marketAnalysis: stage34Data.marketAnalysis,
             skill_gap_report: stage34Data.gapAnalysis
           });
-          await Promise.all([newAts.save(), newRoadmap.save()]);
-          savedAtsObj = newAts.toObject();
-          savedRoadmapObj = newRoadmap.toObject();
-        } catch (dbErr: any) {
-          console.warn("[server] [Analysis] Mongo save notice, storing in local db:", dbErr?.message);
+          savedRoadmapObj = { id: savedRoadmap._id, ...savedRoadmap };
         }
-      }
-
-      if (!savedResumeObj) {
-        const savedResume = localDb.saveResume({
-          userId: uid,
-          text,
-          filename,
-          contentHash,
-          targetRole: role,
-          parsedData: stage12Data.parsedData
-        });
-        savedResumeObj = { id: savedResume._id, ...savedResume };
-
-        const savedAts = localDb.saveAtsResult({
-          userId: uid,
-          resumeId: savedResume._id,
-          ...stage12Data.atsResult
-        });
-        savedAtsObj = { id: savedAts._id, ...savedAts };
-
-        const savedRoadmap = localDb.saveRoadmap({
-          userId: uid,
-          resumeId: savedResume._id,
-          targetRole: role,
-          ...stage5Data,
-          marketAnalysis: stage34Data.marketAnalysis,
-          skill_gap_report: stage34Data.gapAnalysis
-        });
-        savedRoadmapObj = { id: savedRoadmap._id, ...savedRoadmap };
       }
 
       // Deduct 1 analysis credit upon successful completion (or mark 1-time guest scan used)
@@ -5012,9 +5261,20 @@ Return valid JSON with format:
   });
 
   // AI Resume Parsing & Multimodal Document Endpoint (PDFs, Scanned PDFs, Photos)
-  app.post("/api/resume/parse-text", async (req, res) => {
+  app.post("/api/resume/parse-text", optionalAuth, async (req: any, res) => {
     try {
-      const { base64, mimeType: rawMimeType, filename = "document" } = req.body;
+      const { base64, mimeType: rawMimeType, filename = "document", deviceFingerprint } = req.body;
+      if (!req.user) {
+        const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
+        if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
+          return res.status(403).json({
+            error: "Free guest analysis already used",
+            guest_free_scan_used: true,
+            requiresAuth: true,
+            message: "You have already used your 1-time free Guest Analysis on this device or network. Please Sign In or Create a Free Account!"
+          });
+        }
+      }
       if (!base64) {
         return res.status(400).json({ error: "Missing document file data." });
       }
