@@ -112,7 +112,14 @@ export const localDb = {
       emailVerified: user.emailVerified !== undefined ? user.emailVerified : (existing.emailVerified ?? false),
       otp: user.otp !== undefined ? user.otp : (existing.otp || null),
       otpExpires: user.otpExpires !== undefined ? user.otpExpires : (existing.otpExpires || null),
-      usage: user.usage || existing.usage || { analysisCount: 0, windowStartDate: new Date().toISOString() },
+      usage: {
+        analysisCount: 0,
+        tokensUsed: 0,
+        tokenLimit: 50000,
+        windowStartDate: new Date().toISOString(),
+        ...(existing.usage || {}),
+        ...(user.usage || {})
+      },
       preferences,
       createdAt: user.createdAt || existing.createdAt || new Date().toISOString()
     };

@@ -732,6 +732,10 @@ async function generateContentReliably(options: {
 
 const FOUNDER_EMAIL = "kamaljit444501@gmail.com";
 const ADMIN_EMAILS = [FOUNDER_EMAIL];
+const FREE_WEEKLY_SCAN_LIMIT = 3;
+const FREE_HISTORY_SLOT_LIMIT = 3;
+const FREE_TOKEN_LIMIT = 50000;
+const PREMIUM_TOKEN_LIMIT = 1000000;
 const isFounderEmail = (email?: string | null): boolean =>
   typeof email === "string" && email.toLowerCase().trim() === FOUNDER_EMAIL;
 
@@ -751,7 +755,23 @@ async function updateUserUsage(uid: string, update: any) {
   } else {
     const user = localDb.getUserByUid(uid);
     if (user) {
-      localDb.saveUser({ ...user, ...update });
+      const nextUsage: any = { ...(user.usage || {}) };
+      const topLevelUpdate: any = {};
+      for (const [key, val] of Object.entries(update || {})) {
+        if (key === 'usage' && val && typeof val === 'object') {
+          Object.assign(nextUsage, val);
+        } else if (key.startsWith('usage.')) {
+          const subKey = key.slice('usage.'.length);
+          nextUsage[subKey] = val;
+        } else {
+          topLevelUpdate[key] = val;
+        }
+      }
+      localDb.saveUser({
+        ...user,
+        ...topLevelUpdate,
+        usage: nextUsage
+      });
     }
   }
 }
@@ -771,7 +791,6 @@ async function checkAndIncrementUsage(uid: string, shouldIncrement: boolean = tr
   
   if (plan === 'PREMIUM') return { allowed: true, remaining: 999 };
 
-  const WEEKLY_LIMIT = 25; // Generous limit leveraging multi-key pool capacity
   const usage = user.usage || { analysisCount: 0, windowStartDate: now };
   let windowStart = new Date(usage.windowStartDate);
   
@@ -780,50 +799,43 @@ async function checkAndIncrementUsage(uid: string, shouldIncrement: boolean = tr
   }
   
   const diffDays = (now.getTime() - windowStart.getTime()) / (1000 * 3600 * 24);
+  const currentAnalysisCount = Number(usage.analysisCount) || 0;
 
-  // Count actual completed resumes saved in DB
-  let actualSavedCount = 0;
-  try {
-    if (mongoose.connection.readyState === 1) {
-      actualSavedCount = await Resume.countDocuments({ userId: uid });
-    } else {
-      actualSavedCount = (localDb.getResumes(uid) || []).length;
-    }
-  } catch (cErr: any) {
-    console.warn("[server] Resume count lookup warning:", cErr?.message);
-  }
-
-  // Self-heal: If user has fewer completed resumes saved than analysisCount, reconcile!
-  const effectiveAnalysisCount = Math.min(usage.analysisCount || 0, actualSavedCount);
-  if ((usage.analysisCount || 0) > actualSavedCount) {
-    await updateUserUsage(uid, { 'usage.analysisCount': actualSavedCount });
-  }
-
-  // Reset window if more than 7 days passed
+  // Reset scan credit window ONLY after 7 days (deleting resumes never refunds scan credits)
   if (diffDays >= 7) {
     if (shouldIncrement) {
-      const newUsage = { analysisCount: 1, windowStartDate: now };
-      await updateUserUsage(uid, { usage: newUsage });
-      return { allowed: true, remaining: WEEKLY_LIMIT - 1, resetDate: new Date(now.getTime() + 7 * 24 * 3600 * 1000) };
+      await updateUserUsage(uid, {
+        'usage.analysisCount': 1,
+        'usage.windowStartDate': now
+      });
+      return {
+        allowed: true,
+        remaining: FREE_WEEKLY_SCAN_LIMIT - 1,
+        resetDate: new Date(now.getTime() + 7 * 24 * 3600 * 1000)
+      };
     } else {
-      return { allowed: true, remaining: WEEKLY_LIMIT, resetDate: new Date(windowStart.getTime() + 7 * 24 * 3600 * 1000) };
+      return {
+        allowed: true,
+        remaining: FREE_WEEKLY_SCAN_LIMIT,
+        resetDate: new Date(now.getTime() + 7 * 24 * 3600 * 1000)
+      };
     }
   }
 
-  if (effectiveAnalysisCount >= WEEKLY_LIMIT) {
+  if (currentAnalysisCount >= FREE_WEEKLY_SCAN_LIMIT) {
     const resetDate = new Date(windowStart.getTime() + 7 * 24 * 3600 * 1000);
     return { allowed: false, remaining: 0, resetDate };
   }
 
   if (shouldIncrement) {
-    const newCount = effectiveAnalysisCount + 1;
+    const newCount = currentAnalysisCount + 1;
     await updateUserUsage(uid, { 'usage.analysisCount': newCount });
     const resetDate = new Date(windowStart.getTime() + 7 * 24 * 3600 * 1000);
-    return { allowed: true, remaining: WEEKLY_LIMIT - newCount, resetDate };
+    return { allowed: true, remaining: FREE_WEEKLY_SCAN_LIMIT - newCount, resetDate };
   }
   
   const resetDate = new Date(windowStart.getTime() + 7 * 24 * 3600 * 1000);
-  return { allowed: true, remaining: WEEKLY_LIMIT - effectiveAnalysisCount, resetDate };
+  return { allowed: true, remaining: FREE_WEEKLY_SCAN_LIMIT - currentAnalysisCount, resetDate };
 }
 
 
@@ -875,7 +887,7 @@ async function checkHistoryLimit(uid: string) {
     count = localDb.getResumes(uid).length;
   }
   
-  return count < 3;
+  return count < FREE_HISTORY_SLOT_LIMIT;
 }
 
 async function checkModelAccess(uid: string, modelId: string) {
@@ -887,7 +899,7 @@ async function checkModelAccess(uid: string, modelId: string) {
   if (!isProModel) return true;
   
   const user = await getUserUsage(uid);
-  if (user && user.plan === 'PREMIUM') return true;
+  if (user && (isFounderEmail(user.email) || user.plan === 'PREMIUM')) return true;
   
   return false;
 }
@@ -1520,7 +1532,7 @@ async function startServer() {
     res.json(status);
   });
 
-  app.get("/api/users/:uid/usage", async (req, res) => {
+  app.get("/api/users/:uid/usage", optionalAuth, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -1532,11 +1544,19 @@ async function startServer() {
           resetDate: new Date().toISOString(),
           limit: 1,
           tokensUsed: 0,
-          tokenLimit: 50000,
+          tokenLimit: FREE_TOKEN_LIMIT,
           isGuest: true,
           isAdmin: false
         });
       }
+
+      if (!req.user?.uid) {
+        return res.status(401).json({ error: "Access token required" });
+      }
+      if (req.user.uid !== uid && !isFounderEmail(req.user.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot inspect another user's usage." });
+      }
+
       const user = await getUserUsage(uid);
       if (!user) return res.status(404).json({ error: "User not found" });
 
@@ -1551,38 +1571,30 @@ async function startServer() {
       }
       
       const diffDays = (now.getTime() - windowStart.getTime()) / (1000 * 3600 * 24);
-      let currentCount = usage.analysisCount;
+      let currentCount = Number(usage.analysisCount) || 0;
       let effectiveWindowStart = windowStart;
 
+      // Only reset weekly scan credits after 7 full days (deleting resumes never refunds credits)
       if (diffDays >= 7) {
         currentCount = 0;
         effectiveWindowStart = now;
-      }
-
-      // Reconcile with actual completed resumes in DB so failed attempts don't steal user quota
-      let actualSavedCount = 0;
-      try {
-        if (mongoose.connection.readyState === 1) {
-          actualSavedCount = await Resume.countDocuments({ userId: uid });
-        } else {
-          actualSavedCount = (localDb.getResumes(uid) || []).length;
+        if ((Number(usage.analysisCount) || 0) > 0) {
+          await updateUserUsage(uid, {
+            'usage.analysisCount': 0,
+            'usage.windowStartDate': now
+          }).catch(() => {});
         }
-      } catch (e: any) {
-        console.warn("[server] Actual resume count error in usage:", e?.message);
-      }
-
-      if (currentCount > actualSavedCount) {
-        currentCount = actualSavedCount;
-        updateUserUsage(uid, { 'usage.analysisCount': actualSavedCount }).catch(() => {});
       }
 
       const isAdmin = isFounderEmail(user.email);
       const effectivePlan = isAdmin ? 'ADMIN' : (plan === 'PREMIUM' ? 'PREMIUM' : 'FREE');
-      const limit = (effectivePlan === 'PREMIUM' || isAdmin) ? 9999 : 3;
+      const limit = (effectivePlan === 'PREMIUM' || isAdmin) ? 9999 : FREE_WEEKLY_SCAN_LIMIT;
       const availableCredits = (effectivePlan === 'PREMIUM' || isAdmin) ? 999 : Math.max(0, limit - currentCount);
       const resetDate = new Date(effectiveWindowStart.getTime() + 7 * 24 * 3600 * 1000);
       const tokensUsed = usage.tokensUsed || 0;
-      const tokenLimit = usage.tokenLimit || (effectivePlan === 'PREMIUM' || isAdmin ? 1000000 : 50000);
+      const tokenLimit = (effectivePlan === 'PREMIUM' || isAdmin)
+        ? Math.max(Number(usage.tokenLimit) || 0, PREMIUM_TOKEN_LIMIT)
+        : (Number(usage.tokenLimit) || FREE_TOKEN_LIMIT);
 
       res.json({
         plan: effectivePlan,
@@ -2951,7 +2963,7 @@ async function startServer() {
 
   // --- RESUME DATABASE TRANSACTIONS ---
 
-  app.post("/api/users/:uid/resumes", async (req, res) => {
+  app.post("/api/users/:uid/resumes", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -2961,11 +2973,14 @@ async function startServer() {
           isGuest: true
         });
       }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot write to another user's resume history." });
+      }
       const { text, filename, parsedData, targetRole } = req.body;
 
       const canSave = await checkHistoryLimit(uid);
       if (!canSave) {
-        return res.status(403).json({ error: "Free plan limit reached: You can only save up to 3 resumes in history. Please delete old ones." });
+        return res.status(403).json({ error: `Free plan limit reached: You can only save up to ${FREE_HISTORY_SLOT_LIMIT} resumes in history. Please delete old ones.` });
       }
 
       if (isMongoConnected()) {
@@ -3038,6 +3053,15 @@ async function startServer() {
       const filename = String(resumeData?.filename || "Guest_Resume.pdf").trim();
       const parsedData = resumeData?.parsedData || {};
       const contentHash = resumeData?.contentHash || calculateHash(resumeText);
+
+      const usageCheck = await checkAndIncrementUsage(uid, false);
+      if (!usageCheck.allowed) {
+        const resetStr = usageCheck.resetDate ? new Date(usageCheck.resetDate).toLocaleDateString() : '7 days';
+        return res.status(403).json({
+          error: "Weekly scan limit reached",
+          message: `You have used all ${FREE_WEEKLY_SCAN_LIMIT} free resume scans for this 7-day cycle. Quota resets on ${resetStr}.`
+        });
+      }
 
       if (isMongoConnected()) {
         const ownerUser = await User.findOne({ uid });
@@ -3118,6 +3142,10 @@ async function startServer() {
           roadmap: savedRoadmapObj
         });
       } else {
+        const canSaveLocal = await checkHistoryLimit(uid);
+        if (!canSaveLocal) {
+          return res.status(403).json({ error: `History slots full (${FREE_HISTORY_SLOT_LIMIT}/${FREE_HISTORY_SLOT_LIMIT}). Delete an older resume to save this guest scan.` });
+        }
         const savedResume = localDb.saveResume({
           userId: uid,
           text: resumeText,
@@ -3136,6 +3164,7 @@ async function startServer() {
           const savedRoadmap = localDb.saveRoadmap({ ...roadmap, _id: undefined, userId: uid, resumeId: savedResume._id, targetRole: finalRole, marketAnalysis: marketAnalysis || roadmap.marketAnalysis });
           savedRoadmapObj = { id: savedRoadmap._id, ...savedRoadmap };
         }
+        await checkAndIncrementUsage(uid, true);
         return res.json({
           success: true,
           resume: { id: savedResume._id, ...savedResume },
@@ -3149,10 +3178,13 @@ async function startServer() {
     }
   });
 
-  app.get("/api/users/:uid/resumes", async (req, res) => {
+  app.get("/api/users/:uid/resumes", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) return res.json([]);
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot view another user's resume history." });
+      }
       const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
       // 1. Auto-cleanup: Prune resumes older than 30 days (Data Retention Policy)
@@ -3283,22 +3315,23 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/users/:uid/resumes", async (req, res) => {
+  app.delete("/api/users/:uid/resumes", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       const cleanUid = (uid || "").trim();
+      if (req.user?.uid !== cleanUid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot delete another user's resume history." });
+      }
       console.log(`[server] [History] Clearing ALL history for user: ${cleanUid}`);
       if (isMongoConnected()) {
         const resDel = await Resume.deleteMany({ userId: cleanUid });
         const atsDel = await AtsResult.deleteMany({ userId: cleanUid });
         const roadDel = await Roadmap.deleteMany({ userId: cleanUid });
-        console.log(`[server] [History] Deleted: ${resDel.deletedCount} resumes, ${atsDel.deletedCount} ATS results, ${roadDel.deletedCount} roadmaps`);
+        console.log(`[server] [History] Deleted: ${resDel.deletedCount} resumes, ${atsDel.deletedCount} ATS results, ${roadDel.deletedCount} roadmaps (History slots freed; 7-day scan credits unchanged)`);
         localDb.deleteAllResumes(cleanUid);
-        await updateUserUsage(cleanUid, { 'usage.analysisCount': 0 });
         res.json({ success: true, count: resDel.deletedCount });
       } else {
         localDb.deleteAllResumes(cleanUid);
-        await updateUserUsage(cleanUid, { 'usage.analysisCount': 0 });
         res.json({ success: true });
       }
     } catch (err: any) {
@@ -3307,11 +3340,14 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/users/:uid/resumes/:id", async (req, res) => {
+  app.delete("/api/users/:uid/resumes/:id", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid, id } = req.params;
       const cleanUid = (uid || "").trim();
       const cleanId = (id || "").trim();
+      if (req.user?.uid !== cleanUid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot delete another user's resume." });
+      }
       console.log(`[server] [History] Deleting single resume ${cleanId} for user: ${cleanUid}`);
       
       let deletedCount = 0;
@@ -3326,8 +3362,7 @@ async function startServer() {
         
         // If not matched by cleanUid, check if requesting user is admin or match without uid restriction
         if (resDel.deletedCount === 0) {
-          const requestingUser = await User.findOne({ uid: cleanUid });
-          const isAdmin = isFounderEmail(requestingUser?.email);
+          const isAdmin = isFounderEmail(req.user?.email);
           if (isAdmin) {
             resDel = await Resume.deleteOne({ $or: idConditions });
           } else {
@@ -3349,16 +3384,14 @@ async function startServer() {
         // Also cleanup in localDb if present
         localDb.deleteResume(cleanUid, cleanId);
 
-        // Immediately update usage.analysisCount to match remaining resumes count
+        // Freed up 1 history slot; 7-day scan credits remain unaffected until weekly reset
         const remainingCount = await Resume.countDocuments({ userId: cleanUid });
-        await updateUserUsage(cleanUid, { 'usage.analysisCount': remainingCount });
-        console.log(`[server] [History] Auto-restored token/slot: user ${cleanUid} now has ${remainingCount} resumes`);
+        console.log(`[server] [History] Freed history slot: user ${cleanUid} now has ${remainingCount}/${FREE_HISTORY_SLOT_LIMIT} saved resumes (scan credits unchanged)`);
 
         res.json({ success: true, deletedCount, remainingCount });
       } else {
         localDb.deleteResume(cleanUid, cleanId);
         const remainingCount = (localDb.getResumes(cleanUid) || []).length;
-        await updateUserUsage(cleanUid, { 'usage.analysisCount': remainingCount });
         res.json({ success: true, deletedCount: 1, remainingCount });
       }
     } catch (err: any) {
@@ -3367,19 +3400,30 @@ async function startServer() {
     }
   });
 
-  // Emergency quota reset/heal endpoint
-  app.post("/api/users/:uid/reset-usage", async (req, res) => {
+  // Emergency quota reset endpoint (Strictly Founder Admin only)
+  app.post("/api/users/:uid/reset-usage", authenticateToken, async (req: any, res: any) => {
     try {
+      if (!isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Only the Founder Admin can reset scan credits." });
+      }
       const { uid } = req.params;
       const cleanUid = (uid || "").trim();
-      let actualCount = 0;
-      if (isMongoConnected()) {
-        actualCount = await Resume.countDocuments({ userId: cleanUid });
-      } else {
-        actualCount = (localDb.getResumes(cleanUid) || []).length;
+      const targetUser = await getUserUsage(cleanUid);
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" });
       }
-      await updateUserUsage(cleanUid, { 'usage.analysisCount': actualCount });
-      res.json({ success: true, analysisCount: actualCount, availableCredits: Math.max(0, 3 - actualCount) });
+      const now = new Date();
+      await updateUserUsage(cleanUid, {
+        'usage.analysisCount': 0,
+        'usage.windowStartDate': now
+      });
+      res.json({
+        success: true,
+        analysisCount: 0,
+        availableCredits: FREE_WEEKLY_SCAN_LIMIT,
+        limit: FREE_WEEKLY_SCAN_LIMIT,
+        resetDate: new Date(now.getTime() + 7 * 24 * 3600 * 1000).toISOString()
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -3387,7 +3431,7 @@ async function startServer() {
 
   // --- ATS SCORE DATABASE TRANSACTIONS ---
 
-  app.post("/api/users/:uid/atsResults", async (req, res) => {
+  app.post("/api/users/:uid/atsResults", authenticateToken, async (req: any, res: any) => {
     try {
       const {
         uid,
@@ -3398,6 +3442,9 @@ async function startServer() {
           requiresAuth: true,
           isGuest: true
         });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot write to another user's ATS history." });
       }
       const {
         score,
@@ -3487,7 +3534,7 @@ async function startServer() {
 
   // --- ROADMAP DATABASE TRANSACTIONS ---
 
-  app.post("/api/users/:uid/roadmaps", async (req, res) => {
+  app.post("/api/users/:uid/roadmaps", authenticateToken, async (req: any, res: any) => {
     try {
       const { uid } = req.params;
       if (isGuestUid(uid)) {
@@ -3496,6 +3543,9 @@ async function startServer() {
           requiresAuth: true,
           isGuest: true
         });
+      }
+      if (req.user?.uid !== uid && !isFounderEmail(req.user?.email)) {
+        return res.status(403).json({ error: "Access denied. Cannot write to another user's roadmap history." });
       }
       const { title, targetRole, sprints, salary_projection, skill_gap_report, marketAnalysis, resumeId } = req.body;
       if (isMongoConnected()) {
@@ -4807,16 +4857,29 @@ Return valid JSON with format:
         }
       }
 
-      // Check scan usage quota for authenticated users
+      // Check scan usage quota, history slot limit, and model access for authenticated users
       if (uid && !uid.startsWith('guest_')) {
         const usageCheck = await checkAndIncrementUsage(uid, false);
         if (!usageCheck.allowed) {
           const resetStr = usageCheck.resetDate ? new Date(usageCheck.resetDate).toLocaleDateString() : '7 days';
           return res.status(403).json({
             error: "Weekly scan limit reached",
-            message: `You have used all 3 free resume scans for this 7-day cycle. Your free quota resets on ${resetStr}.`,
+            message: `You have used all ${FREE_WEEKLY_SCAN_LIMIT} free resume scans for this 7-day cycle. Your free quota resets on ${resetStr}.`,
             resetDate: usageCheck.resetDate
           });
+        }
+
+        const canSaveHistory = await checkHistoryLimit(uid);
+        if (!canSaveHistory) {
+          return res.status(403).json({
+            error: "History slot limit reached",
+            message: `Your ${FREE_HISTORY_SLOT_LIMIT} Career History slots are full (${FREE_HISTORY_SLOT_LIMIT}/${FREE_HISTORY_SLOT_LIMIT}). Please delete an older resume from History before analyzing a new one.`
+          });
+        }
+
+        const hasAccess = await checkModelAccess(uid, model);
+        if (!hasAccess) {
+          return res.status(403).json({ error: "Premium model locked", message: "This model is only available in the Premium plan." });
         }
       }
 
@@ -6045,11 +6108,13 @@ Return ONLY a valid JSON object matching this exact schema:
         attachmentsContext += "Instructions: Provide clear, expert guidance on the user's question regarding these uploaded documents/images. Analyze any resume, code snippet, certificate, or image details provided.\n";
       }
 
-      // Token Limit Check (Official Founder exempt)
+      // Token Limit Check (Official Founder exempt; Premium users get 1,000,000 minimum)
       const isAdmin = isFounderEmail(user.email);
       const usage = user.usage || {};
       const tokensUsed = usage.tokensUsed || 0;
-      const tokenLimit = usage.tokenLimit || 50000;
+      const tokenLimit = (isAdmin || user.plan === 'PREMIUM')
+        ? Math.max(Number(usage.tokenLimit) || 0, PREMIUM_TOKEN_LIMIT)
+        : (Number(usage.tokenLimit) || FREE_TOKEN_LIMIT);
 
       if (!isAdmin && tokensUsed >= tokenLimit) {
         return res.status(403).json({ error: "Token limit reached. Please upgrade to Pro for unlimited mentorship." });
