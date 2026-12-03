@@ -3913,25 +3913,13 @@ async function startServer() {
     };
   }
 
-  // 2. Dual-Engine ATS Score Endpoint - Universal Document Quality + Target-Role Fit (Optional Auth for Guests)
+  // 2. Dual-Engine ATS Score Endpoint - Universal Document Quality + Target-Role Fit (Open for live user checks; DB save only for signed-in users)
   app.post("/api/resume/ats", optionalAuth, async (req: any, res: any) => {
     try {
-      const { text, jobTitle = "General", jobDescription = "", model, uid: bodyUid, resumeId, deviceFingerprint } = req.body;
+      const { text, jobTitle = "General", jobDescription = "", model, uid: bodyUid, resumeId } = req.body;
       const uid = req.user?.uid || bodyUid;
       const isGuest = !req.user;
       if (!text) return res.status(400).json({ error: "Missing text for ATS score" });
-
-      if (isGuest) {
-        const guestStatus = await checkGuestScanEligibility(req, deviceFingerprint);
-        if (!guestStatus.allowed || guestStatus.guest_free_scan_used) {
-          return res.status(403).json({
-            error: "Free guest analysis already used",
-            guest_free_scan_used: true,
-            requiresAuth: true,
-            message: "Your 1-time free Guest Analysis has been used. Please Sign In or Save Account to run unlimited live ATS re-audits!"
-          });
-        }
-      }
 
       if (uid && req.user) {
         const usageCheck = await checkAndIncrementUsage(uid, false); // Check only
