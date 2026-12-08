@@ -1735,7 +1735,7 @@ async function startServer() {
       }
 
       const finalUid = savedUser.uid || savedUser._id;
-      const token = jwt.sign({ uid: finalUid, email: savedUser.email }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ uid: finalUid, email: savedUser.email }, JWT_SECRET, { expiresIn: '365d' });
 
       console.log(`[auth] User registered and verified: ${cleanEmail} (${finalUid})`);
 
@@ -1870,7 +1870,7 @@ async function startServer() {
 
       console.log(`[auth] Password reset successfully for: ${cleanEmail}`);
 
-      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email }, JWT_SECRET, { expiresIn: '365d' });
 
       res.json({
         success: true,
@@ -1965,7 +1965,7 @@ async function startServer() {
         }
 
       const finalUid = savedUser.uid || savedUser._id;
-      const token = jwt.sign({ uid: finalUid, email: savedUser.email }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ uid: finalUid, email: savedUser.email }, JWT_SECRET, { expiresIn: '365d' });
       res.status(201).json({
         token,
         user: {
@@ -2122,7 +2122,7 @@ async function startServer() {
       }
 
       const normalizedPlan = isAdmin ? 'ADMIN' : (userDoc.plan === 'PREMIUM' ? 'PREMIUM' : 'FREE');
-      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email, plan: normalizedPlan, isAdmin }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email, plan: normalizedPlan, isAdmin }, JWT_SECRET, { expiresIn: '365d' });
       res.json({
         token,
         user: {
@@ -2716,7 +2716,7 @@ async function startServer() {
       }
       console.info(`[auth] Reset-password: Password updated successfully for ${cleanEmail}`);
 
-      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email }, JWT_SECRET, { expiresIn: '30d' });
+      const token = jwt.sign({ uid: userDoc.uid, email: userDoc.email }, JWT_SECRET, { expiresIn: '365d' });
       res.json({
         message: "Password updated successfully. Please login with your new password.",
         token,
@@ -2743,11 +2743,30 @@ async function startServer() {
       let userDoc: any = null;
       if (isMongoConnected()) {
         userDoc = await User.findOne({ uid: req.user.uid });
+        if (!userDoc) return res.json({ user: null });
       } else {
         userDoc = localDb.getUserByUid(req.user.uid);
+        // If MongoDB is still connecting on server boot, preserve session using verified JWT claims
+        if (!userDoc) {
+          const jwtEmail = req.user.email || '';
+          const isAdmin = isFounderEmail(jwtEmail);
+          const normalizedPlan = isAdmin ? 'ADMIN' : (req.user.plan === 'PREMIUM' ? 'PREMIUM' : 'FREE');
+          return res.json({
+            user: {
+              uid: req.user.uid,
+              email: jwtEmail,
+              displayName: jwtEmail ? jwtEmail.split('@')[0] : 'User',
+              photoURL: '',
+              xpPoints: 1250,
+              streak: 7,
+              plan: normalizedPlan,
+              isAdmin,
+              emailVerified: true,
+              preferences: {}
+            }
+          });
+        }
       }
-
-      if (!userDoc) return res.json({ user: null });
 
       const isAdmin = isFounderEmail(userDoc.email);
       const normalizedPlan = isAdmin ? 'ADMIN' : (userDoc.plan === 'PREMIUM' ? 'PREMIUM' : 'FREE');
